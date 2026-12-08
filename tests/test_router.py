@@ -4,33 +4,40 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+import importlib
 import importlib.util
 import math
-from pathlib import Path
-import sys
+import os
 import threading
 import time
-import unittest
+from types import SimpleNamespace
 from typing import Any
-
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
+import unittest
 
 from cuda_block_rms_router import (
     DEFAULT_BLOCK_SIZE,
     DEFAULT_GUARD_RMS,
     NullStreamBackend,
     SingleStreamFallbackRouter,
+    TorchCudaStreamBackend,
     block_rms_disagreement,
+    resolve_stream_backend,
 )
-from cuda_block_rms_router.benchmark import main as benchmark_main, run_benchmark
+from cuda_block_rms_router.benchmark import main as benchmark_main
+from cuda_block_rms_router.benchmark import run_benchmark
 
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_TORCH = importlib.util.find_spec("torch") is not None
+REQUIRE_TORCH = os.environ.get("REQUIRE_TORCH_TESTS") == "1"
 
 
-def _make_py_batch(n: int, c: int, h: int, w: int, value: float = 0.0) -> list[list[list[list[float]]]]:
+def _make_py_batch(
+    n: int,
+    c: int,
+    h: int,
+    w: int,
+    value: float = 0.0,
+) -> list[list[list[list[float]]]]:
     return [[[[value for _ in range(w)] for _ in range(h)] for _ in range(c)] for _ in range(n)]
 
 
@@ -87,7 +94,11 @@ class RecordingStreamBackend:
         with self._log_lock:
             stream = self._thread_streams.get(tid)
             if stream is None:
-                stream = RecordingStream(f"caller-{len(self._thread_streams)}", self._log, self._log_lock)
+                stream = RecordingStream(
+                    f"caller-{len(self._thread_streams)}",
+                    self._log,
+                    self._log_lock,
+                )
                 self._thread_streams[tid] = stream
             self._log.append(f"backend.current_stream()->{stream.name}")
             return stream
@@ -100,7 +111,7 @@ class RecordingStreamBackend:
         return RecordingStream(name, self._log, self._log_lock)
 
     @contextmanager
-    def stream_context(self, stream: RecordingStream):
+    def stream_context(self, stream: Any):
         prev = self.active_stream_name
         with self._log_lock:
             self._log.append(f"stream_context.enter({stream.name})")
@@ -111,6 +122,20 @@ class RecordingStreamBackend:
             self.active_stream_name = prev
             with self._log_lock:
                 self._log.append(f"stream_context.exit({stream.name})")
+
+
+class TrackedCudaInput(list):
+    """List subclass emulating a CUDA tensor exposing ``is_cuda`` and ``record_stream``."""
+
+    is_cuda = True
+
+    def __init__(self, data: Any, log: list[str], label: str) -> None:
+        super().__init__(data)
+        self._log = log
+        self._label = label
+
+    def record_stream(self, stream: Any) -> None:
+        self._log.append(f"{self._label}.record_stream({getattr(stream, 'name', stream)})")
 
 
 class BlockRmsDisagreementTests(unittest.TestCase):
@@ -128,7 +153,7 @@ class BlockRmsDisagreementTests(unittest.TestCase):
 
     def test_odd_non_divisible_edge_block_ceil_mode(self) -> None:
         # 70x70 with block_size=64 -> bottom-right edge tile is 6x6.
-        # Under ceil_mode=True, averaging only valid in-bounds pixels gives RMS == 0.50 (NOT diluted).
+        # Under ceil_mode=True, averaging only valid in-bounds pixels gives RMS == 0.50.
         x = _make_py_batch(1, 3, 70, 70, 0.0)
         y = _make_py_batch(1, 3, 70, 70, 0.0)
         for ch in range(3):
@@ -141,8 +166,6 @@ class BlockRmsDisagreementTests(unittest.TestCase):
     def test_frame_smaller_than_block_size(self) -> None:
         x = _make_py_batch(1, 3, 7, 11, 0.1)
         y = _make_py_batch(1, 3, 7, 11, 0.1)
-        # Single pixel delta in channel 0 only: mean across 3 channels = (0.6^2)/3 = 0.12
-        # Averaged across 7*11 = 77 pixels -> sqrt(0.12 / 77)
         x[0][0][3][5] = 0.7
         expected = math.sqrt((0.36 / 3.0) / (7 * 11))
         rms = block_rms_disagreement(x, y, block_size=64)
@@ -151,7 +174,6 @@ class BlockRmsDisagreementTests(unittest.TestCase):
     def test_single_pixel_frame(self) -> None:
         x = [[[[0.0]], [[0.3]], [[0.4]]]]
         y = [[[[0.0]], [[0.0]], [[0.0]]]]
-        # Channel MSE = (0 + 0.09 + 0.16) / 3 = 0.25 / 3
         expected = math.sqrt(0.25 / 3.0)
         rms = block_rms_disagreement(x, y, block_size=64)
         self.assertAlmostEqual(rms[0], expected, places=6)
@@ -159,9 +181,6 @@ class BlockRmsDisagreementTests(unittest.TestCase):
     def test_multi_batch_independent_scores(self) -> None:
         x = _make_py_batch(3, 3, 8, 8, 0.0)
         y = _make_py_batch(3, 3, 8, 8, 0.0)
-        # Frame 0: identical (0.0)
-        # Frame 1: uniform +0.08 across all pixels
-        # Frame 2: +0.20 in top-left 4x4 block only
         for ch in range(3):
             for r in range(8):
                 for c in range(8):
@@ -184,37 +203,47 @@ class BlockRmsDisagreementTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             block_rms_disagreement(x, x, block_size=-8)
         with self.assertRaises(ValueError):
-            block_rms_disagreement(x, x, block_size=True)  # type: ignore[arg-type]
+            block_rms_disagreement(x, x, block_size=True)
 
-    @unittest.skipUnless(HAS_NUMPY, "numpy not installed")
+    @unittest.skipUnless(HAS_NUMPY or REQUIRE_TORCH, "numpy not installed")
     def test_numpy_matches_pure_python_on_odd_dimensions(self) -> None:
-        import numpy as np
+        np = importlib.import_module("numpy")
 
         rng = np.random.default_rng(7)
         a_np = rng.uniform(0.0, 1.0, size=(2, 3, 19, 27)).astype(np.float64)
         b_np = rng.uniform(0.0, 1.0, size=(2, 3, 19, 27)).astype(np.float64)
         rms_np = block_rms_disagreement(a_np, b_np, block_size=8)
         rms_py = block_rms_disagreement(a_np.tolist(), b_np.tolist(), block_size=8)
-        for v_np, v_py in zip(rms_np.tolist(), rms_py):
+        for v_np, v_py in zip(rms_np.tolist(), rms_py, strict=True):
             self.assertAlmostEqual(v_np, v_py, places=6)
 
-    @unittest.skipUnless(HAS_TORCH and HAS_NUMPY, "torch/numpy not installed")
-    def test_torch_matches_numpy_on_odd_and_small_dimensions(self) -> None:
-        import numpy as np
-        import torch
+    @unittest.skipUnless((HAS_TORCH and HAS_NUMPY) or REQUIRE_TORCH, "torch/numpy not installed")
+    def test_torch_matches_numpy_on_odd_1080p_remainder_and_small_dims(self) -> None:
+        np = importlib.import_module("numpy")
+        torch = importlib.import_module("torch")
 
         rng = np.random.default_rng(123)
-        for shape, bsize in [((2, 3, 70, 70), 64), ((2, 3, 17, 23), 64), ((3, 3, 64, 128), 32)]:
+        shapes = [
+            ((2, 3, 70, 70), 64),
+            ((2, 3, 17, 23), 64),
+            ((1, 3, 120, 136), 64),  # 120 = 64 + 56 (1080p vertical remainder semantics)
+            ((3, 3, 64, 128), 32),
+        ]
+        for shape, bsize in shapes:
             a_np = rng.uniform(0.0, 1.0, size=shape).astype(np.float32)
             b_np = rng.uniform(0.0, 1.0, size=shape).astype(np.float32)
             rms_np = block_rms_disagreement(a_np, b_np, block_size=bsize)
-            rms_t = block_rms_disagreement(torch.from_numpy(a_np), torch.from_numpy(b_np), block_size=bsize)
-            for v_np, v_t in zip(rms_np.tolist(), rms_t.tolist()):
+            rms_t = block_rms_disagreement(
+                torch.from_numpy(a_np),
+                torch.from_numpy(b_np),
+                block_size=bsize,
+            )
+            for v_np, v_t in zip(rms_np.tolist(), rms_t.tolist(), strict=True):
                 self.assertAlmostEqual(v_np, v_t, places=5)
 
 
 class SingleStreamFallbackRouterTests(unittest.TestCase):
-    def test_exact_cuda_stream_handoff_order(self) -> None:
+    def test_exact_cuda_stream_handoff_and_record_stream_order(self) -> None:
         log: list[str] = []
         log_lock = threading.Lock()
         backend = RecordingStreamBackend(log, log_lock)
@@ -223,7 +252,7 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
         def primary(a: Any, b: Any, t: float) -> Any:
             with log_lock:
                 log.append("primary.run")
-            return a
+            return TrackedCudaInput(a, log, "primary_out")
 
         def fallback(a: Any, b: Any, t: float) -> Any:
             with log_lock:
@@ -238,8 +267,8 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
             stream_backend=backend,
             lock=lock,
         )
-        frame_a = _make_py_batch(1, 3, 8, 8, 0.2)
-        frame_b = _make_py_batch(1, 3, 8, 8, 0.2)
+        frame_a = TrackedCudaInput(_make_py_batch(1, 3, 8, 8, 0.2), log, "frame_a")
+        frame_b = TrackedCudaInput(_make_py_batch(1, 3, 8, 8, 0.2), log, "frame_b")
         result = router.route(frame_a, frame_b, 0.5)
 
         self.assertEqual(result.fallback_mask, [False])
@@ -251,6 +280,9 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
                 "lock.acquire",
                 "backend.current_stream()->caller-0",
                 "dedicated-0.wait_stream(caller-0)",
+                "frame_a.record_stream(dedicated-0)",
+                "frame_b.record_stream(dedicated-0)",
+                "primary_out.record_stream(dedicated-0)",
                 "stream_context.enter(dedicated-0)",
                 "fallback.run(active=dedicated-0)",
                 "stream_context.exit(dedicated-0)",
@@ -259,9 +291,74 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
             ],
         )
 
+    def test_torch_cuda_stream_backend_and_resolver_with_mock_torch(self) -> None:
+        log: list[str] = []
+        log_lock = threading.Lock()
+        backend_events = RecordingStreamBackend(log, log_lock)
+
+        fake_cuda_off = SimpleNamespace(is_available=lambda: False)
+        fake_torch_off = SimpleNamespace(cuda=fake_cuda_off)
+        with self.assertRaises(RuntimeError):
+            TorchCudaStreamBackend(torch_module=fake_torch_off)
+        self.assertIsInstance(
+            resolve_stream_backend(prefer_cuda=True, torch_module=fake_torch_off),
+            NullStreamBackend,
+        )
+
+        fake_cuda_on = SimpleNamespace(
+            is_available=lambda: True,
+            current_stream=lambda device=None: backend_events.current_stream(),
+            Stream=lambda device=None: backend_events.create_stream(),
+            stream=lambda s: backend_events.stream_context(s),
+        )
+        fake_torch_on = SimpleNamespace(cuda=fake_cuda_on)
+        resolved = resolve_stream_backend(prefer_cuda=True, torch_module=fake_torch_on)
+        self.assertIsInstance(resolved, TorchCudaStreamBackend)
+
+        router = SingleStreamFallbackRouter(
+            primary=lambda a, b, t: a,
+            fallback=lambda a, b, t: b,
+            block_size=8,
+            guard_rms=DEFAULT_GUARD_RMS,
+            stream_backend=resolved,
+        )
+        batch = _make_py_batch(1, 3, 8, 8, 0.25)
+        out = router.route(batch, batch, 0.5)
+        self.assertEqual(out.fallback_mask, [False])
+        self.assertIn("dedicated-0.wait_stream(caller-0)", log)
+        self.assertIn("stream_context.enter(dedicated-0)", log)
+        self.assertIn("dedicated-0.synchronize()", log)
+
+    def test_single_rms_host_sync_per_route_call(self) -> None:
+        from unittest.mock import patch
+
+        from cuda_block_rms_router import router as router_mod
+
+        calls = 0
+        orig_extract = router_mod._extract_rms_values
+
+        def counting_extract(rms: Any) -> list[float]:
+            nonlocal calls
+            calls += 1
+            return orig_extract(rms)
+
+        router = SingleStreamFallbackRouter(
+            primary=lambda a, b, t: a,
+            fallback=lambda a, b, t: b,
+            block_size=8,
+            guard_rms=DEFAULT_GUARD_RMS,
+            stream_backend=NullStreamBackend(),
+        )
+        a = _make_py_batch(2, 3, 8, 8, 0.1)
+        b = _make_py_batch(2, 3, 8, 8, 0.3)
+
+        with patch.object(router_mod, "_extract_rms_values", side_effect=counting_extract):
+            res = router.route(a, b, 0.5)
+
+        self.assertEqual(res.fallback_mask, [True, True])
+        self.assertEqual(calls, 1, "RMS values must only be transferred to host once per batch")
+
     def test_threshold_boundary_strict_greater_than(self) -> None:
-        # Use exact binary float 0.125 (1/8) so rms == guard_rms without IEEE-754 decimal rounding noise.
-        # Exact equality MUST stay on primary (`>` not `>=`).
         primary_eq = _make_py_batch(1, 3, 8, 8, 0.0)
         fallback_eq = _make_py_batch(1, 3, 8, 8, 0.125)
 
@@ -301,7 +398,6 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
 
         p_batch = _make_py_batch(2, 3, 8, 8, 0.1)
         f_batch = _make_py_batch(2, 3, 8, 8, 0.1)
-        # Make frame 1 disagree by 0.25 while frame 0 agrees
         for ch in range(3):
             for r in range(8):
                 for c in range(8):
@@ -342,7 +438,6 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
                 active_fallback += 1
                 if active_fallback > max_concurrent_fallback:
                     max_concurrent_fallback = active_fallback
-            # Yield thread briefly inside lock to expose any mutual-exclusion defect
             time.sleep(0.002)
             with counter_lock:
                 active_fallback -= 1
@@ -372,19 +467,22 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = list(pool.map(worker, range(total_jobs)))
 
-        self.assertEqual(max_concurrent_fallback, 1, "Fallback stream must never execute concurrently")
+        self.assertEqual(max_concurrent_fallback, 1, "Fallback stream must never run concurrently")
         self.assertEqual(sum(1 for r in results if r), expected_fallbacks)
         stats = router.stats()
         self.assertEqual(stats.total_frames, total_jobs)
         self.assertEqual(stats.fallback_frames, expected_fallbacks)
         self.assertEqual(stats.calls, total_jobs)
-        # Only ONE dedicated stream should ever have been created
         create_events = [entry for entry in log if entry.startswith("backend.create_stream()")]
         self.assertEqual(len(create_events), 1)
 
-    @unittest.skipUnless(HAS_TORCH, "torch not installed")
-    def test_torch_batch_routing(self) -> None:
-        import torch
+    @unittest.skipUnless(HAS_TORCH or REQUIRE_TORCH, "torch not installed")
+    def test_torch_batch_routing_runs_selection_inside_dedicated_stream(self) -> None:
+        torch = importlib.import_module("torch")
+
+        log: list[str] = []
+        log_lock = threading.Lock()
+        backend = RecordingStreamBackend(log, log_lock)
 
         primary = torch.zeros(2, 3, 16, 16)
         fallback = torch.zeros(2, 3, 16, 16)
@@ -395,12 +493,15 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
             fallback=lambda a, b, t: b,
             block_size=DEFAULT_BLOCK_SIZE,
             guard_rms=DEFAULT_GUARD_RMS,
-            stream_backend=NullStreamBackend(),
+            stream_backend=backend,
         )
         res = router.route(primary, fallback, 0.5)
         self.assertEqual(res.fallback_mask, [False, True])
         self.assertAlmostEqual(float(res.output[0].mean().item()), 0.0, places=6)
         self.assertAlmostEqual(float(res.output[1].mean().item()), 0.25, places=6)
+        self.assertEqual(res.output.requires_grad, False)
+        self.assertIn("stream_context.enter(dedicated-0)", log)
+        self.assertIn("dedicated-0.synchronize()", log)
 
     def test_benchmark_runs_cleanly_pure_python(self) -> None:
         summary = run_benchmark(

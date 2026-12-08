@@ -1,4 +1,4 @@
-"""Spatial block-RMS disagreement metric matching ``vfg_net.py``.
+"""Spatial 64x64 block-RMS disagreement metric for hybrid GPU frame interpolation.
 
 Computes the per-frame maximum ``block_size x block_size`` root-mean-square
 delta across RGB (or arbitrary ``C``) channels for 4D ``(N, C, H, W)`` batches.
@@ -16,8 +16,10 @@ average strictly over valid in-bounds pixels rather than zero-padded area.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+import importlib
 import math
-from typing import Any, Sequence
+from typing import Any
 
 DEFAULT_BLOCK_SIZE: int = 64
 DEFAULT_GUARD_RMS: float = 0.10
@@ -39,12 +41,13 @@ def _validate_block_size(block_size: int) -> None:
 
 
 def _block_rms_torch(primary: Any, fallback: Any, block_size: int) -> Any:
-    import torch
-    import torch.nn.functional as F
+    torch = importlib.import_module("torch")
+    functional = importlib.import_module("torch.nn.functional")
 
     if primary.ndim != 4 or fallback.ndim != 4:
         raise ValueError(
-            f"Expected 4D (N, C, H, W) tensors, got shapes {tuple(primary.shape)} and {tuple(fallback.shape)}"
+            "Expected 4D (N, C, H, W) tensors, "
+            f"got shapes {tuple(primary.shape)} and {tuple(fallback.shape)}"
         )
     if tuple(primary.shape) != tuple(fallback.shape):
         raise ValueError(
@@ -53,33 +56,35 @@ def _block_rms_torch(primary: Any, fallback: Any, block_size: int) -> Any:
     if any(dim <= 0 for dim in primary.shape):
         raise ValueError(f"Frame dimensions must be non-empty, got {tuple(primary.shape)}")
 
-    diff_sq_mean = ((primary.to(dtype=torch.float32) - fallback.to(dtype=torch.float32)) ** 2).mean(
-        dim=1, keepdim=True
-    )
-    # Clamp kernel to spatial size only? No: PyTorch avg_pool2d with ceil_mode=True
-    # fails if kernel_size > input spatial dim in some versions unless we clamp to min(block_size, dim).
-    h, w = int(primary.shape[2]), int(primary.shape[3])
-    kh = min(block_size, h)
-    kw = min(block_size, w)
-    pooled = F.avg_pool2d(diff_sq_mean, kernel_size=(kh, kw), stride=(kh, kw), ceil_mode=True)
-    return pooled.amax(dim=(1, 2, 3)).sqrt()
+    with torch.no_grad():
+        p = primary if primary.dtype == torch.float32 else primary.to(dtype=torch.float32)
+        f = fallback if fallback.dtype == torch.float32 else fallback.to(dtype=torch.float32)
+        diff_sq_mean = ((p - f) ** 2).mean(dim=1, keepdim=True)
+        # Clamp kernel to spatial dims so small frames (H or W < block_size) pool cleanly.
+        h, w = int(primary.shape[2]), int(primary.shape[3])
+        kh = min(block_size, h)
+        kw = min(block_size, w)
+        pooled = functional.avg_pool2d(
+            diff_sq_mean,
+            kernel_size=(kh, kw),
+            stride=(kh, kw),
+            ceil_mode=True,
+        )
+        return pooled.amax(dim=(1, 2, 3)).sqrt()
 
 
 def _block_rms_numpy(primary: Any, fallback: Any, block_size: int) -> Any:
-    import numpy as np
+    np = importlib.import_module("numpy")
 
     a = np.asarray(primary, dtype=np.float64)
     b = np.asarray(fallback, dtype=np.float64)
     if a.ndim != 4 or b.ndim != 4:
-        raise ValueError(
-            f"Expected 4D (N, C, H, W) arrays, got shapes {a.shape} and {b.shape}"
-        )
+        raise ValueError(f"Expected 4D (N, C, H, W) arrays, got shapes {a.shape} and {b.shape}")
     if a.shape != b.shape:
         raise ValueError(f"Frame batch shapes must match, got {a.shape} vs {b.shape}")
     if any(dim <= 0 for dim in a.shape):
         raise ValueError(f"Frame dimensions must be non-empty, got {a.shape}")
 
-    # (N, H, W) per-pixel channel-mean squared error
     mse_hw = np.mean((a - b) ** 2, axis=1)
     n, h, w = mse_hw.shape
     max_block_mse = np.zeros(n, dtype=np.float64)
@@ -123,7 +128,11 @@ def _infer_python_shape(batch: Sequence[Any]) -> tuple[int, int, int, int]:
     return n, c, h, w
 
 
-def _block_rms_python(primary: Sequence[Any], fallback: Sequence[Any], block_size: int) -> list[float]:
+def _block_rms_python(
+    primary: Sequence[Any],
+    fallback: Sequence[Any],
+    block_size: int,
+) -> list[float]:
     shape_a = _infer_python_shape(primary)
     shape_b = _infer_python_shape(fallback)
     if shape_a != shape_b:
@@ -135,10 +144,13 @@ def _block_rms_python(primary: Sequence[Any], fallback: Sequence[Any], block_siz
     for i in range(n):
         frame_a = primary[i]
         frame_b = fallback[i]
-        # Precompute channel-averaged squared error grid (H, W)
         mse_grid = [
             [
-                sum((float(frame_a[ch][r][col]) - float(frame_b[ch][r][col])) ** 2 for ch in range(c)) / c
+                sum(
+                    (float(frame_a[ch][r][col]) - float(frame_b[ch][r][col])) ** 2
+                    for ch in range(c)
+                )
+                / c
                 for col in range(w)
             ]
             for r in range(h)
@@ -163,8 +175,12 @@ def _block_rms_python(primary: Sequence[Any], fallback: Sequence[Any], block_siz
     return results
 
 
-def block_rms_disagreement(primary: Any, fallback: Any, block_size: int = DEFAULT_BLOCK_SIZE) -> Any:
-    """Return ``(N,)`` max ``block_size x block_size`` RMS delta between two ``(N, C, H, W)`` batches.
+def block_rms_disagreement(
+    primary: Any,
+    fallback: Any,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+) -> Any:
+    """Return ``(N,)`` max ``block_size x block_size`` RMS delta between ``(N, C, H, W)`` batches.
 
     Parameters
     ----------

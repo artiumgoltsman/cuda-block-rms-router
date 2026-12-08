@@ -4,20 +4,24 @@ Why pin the fallback interpolator to ONE dedicated CUDA stream inside a lock?
 PyTorch's CUDA caching allocator tracks freed memory pools per CUDA stream.
 When concurrent caller threads invoke a secondary model (e.g., RIFE 4.26) on
 their own caller streams, each stream retains its own cached activation pool
-even when invocations are serialized with ``threading.Lock()``—driving VRAM
+even when invocations are serialized with ``threading.Lock()``, driving VRAM
 past 15.5 GB into host RAM paging.
 
-Pinning fallback execution onto one dedicated stream inside the lock with
-explicit ``wait_stream(caller_stream)`` -> run -> ``synchronize()`` handoffs
-eliminates cross-stream allocator fragmentation while preserving ordering.
+Pinning fallback execution, disagreement scoring, and tensor selection onto one
+dedicated stream inside the lock with explicit ``wait_stream(caller_stream)``
+and ``synchronize()`` handoffs eliminates cross-stream allocator fragmentation
+and prevents cross-stream use-after-free on ``fallback_out`` when the next
+thread reuses the dedicated stream pool.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+import importlib
 import threading
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from .metrics import (
     DEFAULT_BLOCK_SIZE,
@@ -80,9 +84,8 @@ class NullStreamBackend:
 class TorchCudaStreamBackend:
     """PyTorch CUDA stream backend using ``torch.cuda.Stream`` and ``torch.cuda.stream``."""
 
-    def __init__(self, device: Any = None) -> None:
-        import torch
-
+    def __init__(self, device: Any = None, *, torch_module: Any | None = None) -> None:
+        torch = torch_module if torch_module is not None else importlib.import_module("torch")
         if not torch.cuda.is_available():
             raise RuntimeError("TorchCudaStreamBackend requires an available CUDA device")
         self._torch = torch
@@ -98,14 +101,17 @@ class TorchCudaStreamBackend:
         return self._torch.cuda.stream(stream)
 
 
-def resolve_stream_backend(prefer_cuda: bool = True) -> StreamBackend:
+def resolve_stream_backend(
+    prefer_cuda: bool = True,
+    *,
+    torch_module: Any | None = None,
+) -> StreamBackend:
     """Return ``TorchCudaStreamBackend`` when CUDA is available, else ``NullStreamBackend``."""
     if prefer_cuda:
         try:
-            import torch
-
+            torch = torch_module if torch_module is not None else importlib.import_module("torch")
             if torch.cuda.is_available():
-                return TorchCudaStreamBackend()
+                return TorchCudaStreamBackend(torch_module=torch)
         except ImportError:
             pass
     return NullStreamBackend()
@@ -145,6 +151,12 @@ def _invoke_interpolator(interpolator: Any, frame_a: Any, frame_b: Any, t: Any) 
     raise TypeError("Interpolator must be callable or expose a .between(a, b, t) method")
 
 
+def _record_stream_if_cuda(obj: Any, stream: StreamProtocol) -> None:
+    """Mark cross-stream CUDA tensor reads so PyTorch's caching allocator respects lifetime."""
+    if getattr(obj, "is_cuda", False) and hasattr(obj, "record_stream"):
+        obj.record_stream(stream)
+
+
 def _extract_rms_values(rms: Any) -> list[float]:
     if _is_torch_tensor(rms):
         return [float(v) for v in rms.detach().cpu().tolist()]
@@ -153,35 +165,31 @@ def _extract_rms_values(rms: Any) -> list[float]:
     return [float(v) for v in rms]
 
 
-def _select_outputs(primary: Any, fallback: Any, rms: Any, guard_rms: float) -> tuple[Any, list[bool]]:
-    rms_values = _extract_rms_values(rms)
-    mask = [val > guard_rms for val in rms_values]
-
+def _select_outputs_on_stream(primary: Any, fallback: Any, rms: Any, guard_rms: float) -> Any:
+    """Select per-frame outputs directly on the active compute stream without host sync."""
     if _is_torch_tensor(primary) and _is_torch_tensor(fallback):
-        import torch
-
-        bad = rms > guard_rms
-        selected = torch.where(bad.view(-1, 1, 1, 1), fallback, primary)
-        return selected, mask
+        torch = importlib.import_module("torch")
+        with torch.no_grad():
+            bad = rms > guard_rms
+            return torch.where(bad.view(-1, 1, 1, 1), fallback, primary)
 
     if _is_numpy_array(primary) and _is_numpy_array(fallback):
-        import numpy as np
+        np = importlib.import_module("numpy")
+        bad = (rms > guard_rms).reshape(-1, 1, 1, 1)
+        return np.where(bad, fallback, primary)
 
-        bad = np.asarray(mask, dtype=bool).reshape(-1, 1, 1, 1)
-        selected = np.where(bad, fallback, primary)
-        return selected, mask
-
-    selected_list = [fallback[i] if use_fb else primary[i] for i, use_fb in enumerate(mask)]
-    return selected_list, mask
+    return [fallback[i] if float(val) > guard_rms else primary[i] for i, val in enumerate(rms)]
 
 
 class SingleStreamFallbackRouter:
-    """Routes frames to a fast primary interpolator, picking a single-stream fallback on block-RMS disagreement.
+    """Dual-model quality gate pinning fallback inference and selection to one CUDA stream.
 
-    The fallback model is pinned to a single dedicated stream guarded by a lock
-    with explicit ``wait_stream(caller_stream)`` -> run -> ``synchronize()``
-    ordering so multi-threaded callers do not create per-stream VRAM allocator
-    pools.
+    Both primary and fallback interpolators execute to detect localized collapses
+    via 64x64 block-RMS disagreement. Fallback inference, block-RMS scoring, and
+    ``torch.where`` selection all run inside one dedicated CUDA stream guarded by
+    a lock with explicit ``wait_stream(caller_stream)`` and ``synchronize()``
+    handoffs, bounding PyTorch's cached activation pool to a single stream with
+    zero cross-stream use-after-free risk.
     """
 
     def __init__(
@@ -194,7 +202,7 @@ class SingleStreamFallbackRouter:
         stream_backend: StreamBackend | None = None,
         lock: Any | None = None,
     ) -> None:
-        if guard_rms < 0.0:
+        if isinstance(guard_rms, bool) or guard_rms < 0.0:
             raise ValueError(f"guard_rms must be non-negative, got {guard_rms!r}")
         if isinstance(block_size, bool) or not isinstance(block_size, int) or block_size <= 0:
             raise ValueError(f"block_size must be a positive integer, got {block_size!r}")
@@ -225,14 +233,31 @@ class SingleStreamFallbackRouter:
         with self._lock:
             caller_stream = self._backend.current_stream()
             self._fallback_stream.wait_stream(caller_stream)
+            _record_stream_if_cuda(frame_a, self._fallback_stream)
+            _record_stream_if_cuda(frame_b, self._fallback_stream)
+            _record_stream_if_cuda(primary_out, self._fallback_stream)
+
             with self._backend.stream_context(self._fallback_stream):
                 fallback_out = _invoke_interpolator(self._fallback, frame_a, frame_b, t)
+                rms = block_rms_disagreement(
+                    primary_out,
+                    fallback_out,
+                    block_size=self.block_size,
+                )
+                selected = _select_outputs_on_stream(
+                    primary_out,
+                    fallback_out,
+                    rms,
+                    self.guard_rms,
+                )
+
+            # Synchronize before releasing the lock so `selected` is fully materialized
+            # and `fallback_out`'s stream pool can be safely reused by the next thread.
             self._fallback_stream.synchronize()
 
-            rms = block_rms_disagreement(primary_out, fallback_out, block_size=self.block_size)
-            selected, mask = _select_outputs(primary_out, fallback_out, rms, self.guard_rms)
-
+            # Single host transfer of the 1D (N,) RMS vector per batch.
             rms_values = _extract_rms_values(rms)
+            mask = [val > self.guard_rms for val in rms_values]
             fb_count = sum(1 for flag in mask if flag)
             batch_size = len(mask)
             self._fallback_frames += fb_count

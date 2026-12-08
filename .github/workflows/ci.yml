@@ -6,25 +6,84 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  test:
+  lint-and-typecheck:
+    name: Ruff & ty
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
+
+      - name: Run Ruff linter
+        run: uvx ruff check .
+
+      - name: Run Ruff format check
+        run: uvx ruff format --check .
+
+      - name: Run ty static type checker
+        run: uvx ty check .
+
+  test-stdlib:
+    name: Test Stdlib (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
 
-      - name: Run unit test suite (pure stdlib)
-        run: python -m unittest discover -s tests -v
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
 
-      - name: Run benchmark smoke test
-        run: python -m cuda_block_rms_router.benchmark --frames 20 --height 32 --width 32 --pure-python
+      - name: Run unit test suite (pure stdlib + mock CUDA backend)
+        run: uv run --no-project --python ${{ matrix.python-version }} python -I -X utf8 -m unittest discover -s tests -t . -v
+
+      - name: Run stdlib benchmark smoke test
+        run: uv run --python ${{ matrix.python-version }} python -X utf8 -m cuda_block_rms_router.benchmark --frames 20 --height 32 --width 32 --pure-python
+
+  test-torch-numpy:
+    name: Test PyTorch CPU + NumPy (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.14"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
+
+      - name: Install Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Run full suite with PyTorch CPU + NumPy (0 skipped enforced)
+        env:
+          REQUIRE_TORCH_TESTS: "1"
+        run: >-
+          uv run --python ${{ matrix.python-version }}
+          --index https://download.pytorch.org/whl/cpu
+          --with numpy --with torch
+          python -X utf8 -m unittest discover -s tests -t . -v
+
+      - name: Run PyTorch CPU benchmark smoke test
+        run: >-
+          uv run --python ${{ matrix.python-version }}
+          --index https://download.pytorch.org/whl/cpu
+          --with numpy --with torch
+          python -X utf8 -m cuda_block_rms_router.benchmark
+          --backend torch --frames 20 --height 128 --width 128
