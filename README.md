@@ -87,10 +87,10 @@ from cuda_block_rms_router import (
 )
 
 router = SingleStreamFallbackRouter(
-    primary=vfg_interpolator,       # callable or object with .between(a, b, t)
-    fallback=rife_interpolator,     # pinned onto 1 dedicated CUDA stream inside a lock
+    primary=vfg_interpolator,  # callable or object with .between(a, b, t)
+    fallback=rife_interpolator,  # pinned onto 1 dedicated CUDA stream inside a lock
     block_size=DEFAULT_BLOCK_SIZE,  # 64
-    guard_rms=DEFAULT_GUARD_RMS,    # 0.10
+    guard_rms=DEFAULT_GUARD_RMS,  # 0.10
 )
 
 blended = router.between(frame_a, frame_b, t=0.5)
