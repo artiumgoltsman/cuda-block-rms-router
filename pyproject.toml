@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuda-block-rms-router"
+version = "0.1.0"
+description = "64x64 block-RMS disagreement router and single-stream CUDA allocator fix for hybrid GPU frame interpolation."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [
+  {name = "Artium Goltsman"}
+]
+keywords = ["cuda", "pytorch", "frame-interpolation", "vram", "video-pipeline", "optical-flow"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Multimedia :: Video",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.24"]
+torch = ["torch>=2.1"]
+
+[project.urls]
+Homepage = "https://artium-goltsman.pages.dev/#lab-cuda"
+Repository = "https://github.com/artiumgoltsman/cuda-block-rms-router"
+
+[tool.setuptools.packages.find]
+include = ["cuda_block_rms_router*"]
