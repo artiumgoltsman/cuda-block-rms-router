@@ -269,7 +269,8 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
         )
         frame_a = TrackedCudaInput(_make_py_batch(1, 3, 8, 8, 0.2), log, "frame_a")
         frame_b = TrackedCudaInput(_make_py_batch(1, 3, 8, 8, 0.2), log, "frame_b")
-        result = router.route(frame_a, frame_b, 0.5)
+        t_cuda = TrackedCudaInput([0.5], log, "t_tensor")
+        result = router.route(frame_a, frame_b, t_cuda)
 
         self.assertEqual(result.fallback_mask, [False])
         self.assertEqual(
@@ -282,6 +283,7 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
                 "dedicated-0.wait_stream(caller-0)",
                 "frame_a.record_stream(dedicated-0)",
                 "frame_b.record_stream(dedicated-0)",
+                "t_tensor.record_stream(dedicated-0)",
                 "primary_out.record_stream(dedicated-0)",
                 "stream_context.enter(dedicated-0)",
                 "fallback.run(active=dedicated-0)",
@@ -502,6 +504,139 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
         self.assertEqual(res.output.requires_grad, False)
         self.assertIn("stream_context.enter(dedicated-0)", log)
         self.assertIn("dedicated-0.synchronize()", log)
+
+    def test_nan_and_inf_fail_closed_stdlib_and_raise_when_both_non_finite(self) -> None:
+        # Primary NaN/Inf -> routed to finite fallback (never fail-open!)
+        for bad_val in (float("nan"), float("inf")):
+            primary = _make_py_batch(2, 3, 8, 8, 0.2)
+            fallback = _make_py_batch(2, 3, 8, 8, 0.2)
+            primary[1][0][3][3] = bad_val
+            fallback[1] = _make_py_batch(1, 3, 8, 8, 0.45)[0]
+
+            router = SingleStreamFallbackRouter(
+                primary=lambda a, b, t: a,
+                fallback=lambda a, b, t: b,
+                block_size=4,
+                guard_rms=0.10,
+                stream_backend=NullStreamBackend(),
+            )
+            res = router.route(primary, fallback, 0.5)
+            self.assertEqual(res.fallback_mask, [False, True])
+            self.assertAlmostEqual(res.output[0][0][0][0], 0.2, places=6)
+            self.assertAlmostEqual(res.output[1][0][3][3], 0.45, places=6)
+            self.assertTrue(math.isfinite(router.stats().mean_rms))
+
+        # Both primary and fallback non-finite -> explicit ValueError
+        p_nan = _make_py_batch(1, 3, 8, 8, 0.2)
+        f_nan = _make_py_batch(1, 3, 8, 8, 0.2)
+        p_nan[0][0][0][0] = float("nan")
+        f_nan[0][0][0][0] = float("inf")
+        router_err = SingleStreamFallbackRouter(
+            primary=lambda a, b, t: a,
+            fallback=lambda a, b, t: b,
+            block_size=4,
+            guard_rms=0.10,
+            stream_backend=NullStreamBackend(),
+        )
+        with self.assertRaises(ValueError):
+            router_err.route(p_nan, f_nan, 0.5)
+
+    @unittest.skipUnless(HAS_NUMPY or REQUIRE_TORCH, "numpy not installed")
+    def test_nan_and_inf_fail_closed_numpy(self) -> None:
+        np = importlib.import_module("numpy")
+
+        primary = np.full((2, 3, 8, 8), 0.2, dtype=np.float32)
+        fallback = np.full((2, 3, 8, 8), 0.2, dtype=np.float32)
+        primary[1, 0, 2, 2] = np.nan
+        fallback[1] = 0.4
+
+        router = SingleStreamFallbackRouter(
+            primary=lambda a, b, t: a,
+            fallback=lambda a, b, t: b,
+            block_size=4,
+            guard_rms=0.10,
+            stream_backend=NullStreamBackend(),
+        )
+        res = router.route(primary, fallback, 0.5)
+        self.assertEqual(res.fallback_mask, [False, True])
+        self.assertTrue(bool(np.all(np.isfinite(res.output))))
+        self.assertAlmostEqual(float(res.output[1, 0, 2, 2]), 0.4, places=5)
+
+        fallback_bad = fallback.copy()
+        fallback_bad[1, 0, 0, 0] = np.inf
+        with self.assertRaises(ValueError):
+            router.route(primary, fallback_bad, 0.5)
+
+    @unittest.skipUnless(HAS_TORCH or REQUIRE_TORCH, "torch not installed")
+    def test_torch_nan_inf_fail_closed_no_grad_nn_module_and_float16(self) -> None:
+        torch = importlib.import_module("torch")
+
+        # 1. Real nn.Module fallback executes inside torch.no_grad() -> out.grad_fn is None
+        class FallbackNet(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.conv = torch.nn.Conv2d(3, 3, kernel_size=1)
+                with torch.no_grad():
+                    self.conv.weight.fill_(0.0)
+                    self.conv.bias.fill_(0.5)
+
+            def between(self, a: Any, b: Any, t: Any) -> Any:
+                return self.conv(b)
+
+        fb_net = FallbackNet()
+        a_grad = torch.zeros((1, 3, 16, 16), dtype=torch.float32, requires_grad=True)
+        b_grad = torch.zeros((1, 3, 16, 16), dtype=torch.float32, requires_grad=True)
+        router_ng = SingleStreamFallbackRouter(
+            primary=lambda a, b, t: a.detach(),
+            fallback=fb_net,
+            block_size=8,
+            guard_rms=0.10,
+            stream_backend=NullStreamBackend(),
+        )
+        res_ng = router_ng.route(a_grad, b_grad, 0.5)
+        self.assertEqual(res_ng.fallback_mask, [True])
+        self.assertIsNone(res_ng.output.grad_fn)
+        self.assertFalse(res_ng.output.requires_grad)
+
+        # 2. NaN / Inf in primary routes fail-closed to finite fallback; both non-finite raises
+        p_nan = torch.full((2, 3, 8, 8), 0.2, dtype=torch.float32)
+        f_ok = torch.full((2, 3, 8, 8), 0.2, dtype=torch.float32)
+        p_nan[1, 0, 1, 1] = float("nan")
+        f_ok[1] = 0.6
+        router_t = SingleStreamFallbackRouter(
+            primary=lambda a, b, t: a,
+            fallback=lambda a, b, t: b,
+            block_size=4,
+            guard_rms=0.10,
+            stream_backend=NullStreamBackend(),
+        )
+        res_nan = router_t.route(p_nan, f_ok, 0.5)
+        self.assertEqual(res_nan.fallback_mask, [False, True])
+        self.assertTrue(bool(torch.isfinite(res_nan.output).all().item()))
+        self.assertAlmostEqual(float(res_nan.output[1, 0, 1, 1].item()), 0.6, places=5)
+
+        f_inf = f_ok.clone()
+        f_inf[1, 0, 1, 1] = float("inf")
+        with self.assertRaises(ValueError):
+            router_t.route(p_nan, f_inf, 0.5)
+
+        from unittest.mock import patch
+
+        from cuda_block_rms_router import router as router_mod
+
+        # 3. float16 batch routing preserves fp16 output & performs zero extra finite-check syncs
+        p_fp16 = torch.full((2, 3, 16, 16), 0.2, dtype=torch.float16)
+        f_fp16 = torch.full((2, 3, 16, 16), 0.2, dtype=torch.float16)
+        f_fp16[1] = torch.tensor(0.5, dtype=torch.float16)
+        with patch.object(
+            router_mod,
+            "_assert_all_finite",
+            side_effect=AssertionError("finite fast-path must not trigger extra host sync"),
+        ):
+            res_fp16 = router_t.route(p_fp16, f_fp16, 0.5)
+        self.assertEqual(res_fp16.output.dtype, torch.float16)
+        self.assertEqual(res_fp16.fallback_mask, [False, True])
+        self.assertAlmostEqual(float(res_fp16.output[1].mean().item()), 0.5, places=3)
 
     def test_benchmark_runs_cleanly_pure_python(self) -> None:
         summary = run_benchmark(
