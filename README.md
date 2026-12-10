@@ -31,11 +31,11 @@ When deploying that dual-model gate across multi-threaded worker lanes, a second
 flowchart TD
     IN["Caller Thread (caller_stream_i)"] --> P["Primary: Maxine VFG (3.4 ms/1080p) -> primary_out"]
     P --> LK["Acquire threading.Lock"]
-    LK --> WS["dedicated_stream.wait_stream(caller_stream_i)<br/>record_stream(dedicated_stream) on cross-stream CUDA inputs"]
-    WS --> CTX["with stream_context(dedicated_stream):"]
+    LK --> WS["dedicated_stream.wait_stream(caller_stream_i)<br/>record_stream(dedicated_stream) on a, b, t, primary_out"]
+    WS --> CTX["with stream_context(dedicated_stream), torch.no_grad():"]
     CTX --> FB["Fallback: RIFE 4.26 -> fallback_out"]
     FB --> RMS["max_block_rms_64x64(primary_out, fallback_out) [ceil_mode=True]"]
-    RMS --> SEL["torch.where(rms > 0.10, fallback_out, primary_out) -> selected"]
+    RMS --> SEL["bad = (rms > 0.10) | ~isfinite(rms)<br/>torch.where(bad, fallback_out, primary_out) -> raise ValueError if non-finite"]
     SEL --> SYNC["dedicated_stream.synchronize()<br/>Single host transfer of 1D (N,) rms vector"]
     SYNC --> OUT["Release Lock -> Return selected (~10% RIFE, +1.22 dB PSNR over RIFE alone)"]
 ```
@@ -49,8 +49,8 @@ $$
 $$
 
 - **`ceil_mode=True` boundary semantics:** On `1080p` (`1080 = 16 x 64 + 56`), the trailing `56`-pixel strip averages strictly over its valid in-bounds pixels (`|b|`), never zero-padded area, so edge collapses keep full RMS magnitude.
-- **`GUARD_RMS = 0.10`:** Empirically separates benign sub-pixel optical-flow differences from localized collapse, **selecting fallback output on ~10% of frames** while holding **+1.22 dB PSNR over RIFE alone** and **0 VRAM paging**.
-- **Stream-safe selection inside the lock:** Fallback inference, block-RMS scoring, and `torch.where` selection all execute on the **single dedicated CUDA stream** before `synchronize()`. Keeping `torch.where` on the dedicated stream (rather than enqueueing it asynchronously on `caller_stream` after releasing the lock) prevents PyTorch's caching allocator from recycling `fallback_out`'s buffer for the next thread while `caller_stream` is still reading it.
+- **`GUARD_RMS = 0.10` + fail-closed `NaN`/`Inf` guard:** Empirically separates benign sub-pixel optical-flow differences from localized collapse, **selecting fallback output on ~10% of frames** while holding **+1.22 dB PSNR over RIFE alone** and **0 VRAM paging**. Non-finite RMS values (`NaN`/`Inf`) always route to the fallback across Torch, NumPy, and stdlib, and if both primary and fallback outputs contain non-finite values the router raises an explicit `ValueError`.
+- **Stream-safe `no_grad` execution inside the lock:** Fallback inference runs inside `torch.no_grad()` (pure-stdlib safe when PyTorch is absent) alongside `record_stream` on `(frame_a, frame_b, t, primary_out)`, block-RMS scoring, and `torch.where` selection on the **single dedicated CUDA stream** before `synchronize()`. Keeping `torch.where` on the dedicated stream prevents PyTorch's caching allocator from recycling `fallback_out`'s buffer for the next thread while `caller_stream` is still reading it.
 
 ---
 
@@ -75,6 +75,9 @@ python -I -X utf8 -m unittest discover -s tests -t . -v
 
 # Run the synthetic multi-threaded quality-gating benchmark (auto-selects torch / numpy / stdlib)
 python -X utf8 -m cuda_block_rms_router.benchmark
+
+# Or via installed console script entry point
+cuda-block-rms-bench --frames 60 --backend auto
 ```
 
 ### Python API

@@ -20,6 +20,8 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import importlib
+import math
+import sys
 import threading
 from typing import Any, Protocol, runtime_checkable
 
@@ -165,20 +167,63 @@ def _extract_rms_values(rms: Any) -> list[float]:
     return [float(v) for v in rms]
 
 
+def _no_grad_context() -> AbstractContextManager[Any]:
+    """Return ``torch.no_grad()`` when PyTorch is loaded, else a zero-cost ``nullcontext``."""
+    torch = sys.modules.get("torch")
+    if torch is not None and hasattr(torch, "no_grad"):
+        return torch.no_grad()
+    return nullcontext()
+
+
+def _all_finite_py(obj: Any) -> bool:
+    if isinstance(obj, (list, tuple)):
+        return all(_all_finite_py(item) for item in obj)
+    return math.isfinite(float(obj))
+
+
 def _select_outputs_on_stream(primary: Any, fallback: Any, rms: Any, guard_rms: float) -> Any:
-    """Select per-frame outputs directly on the active compute stream without host sync."""
+    """Select per-frame outputs directly on the active compute stream (fail-closed on NaN/Inf).
+
+    Non-finite RMS values (NaN/Inf) are treated as disagreement and routed to ``fallback``.
+    If both primary and fallback outputs contain non-finite values (or the selected output
+    remains non-finite), raises ``ValueError`` rather than returning corrupted frames.
+    """
     if _is_torch_tensor(primary) and _is_torch_tensor(fallback):
         torch = importlib.import_module("torch")
         with torch.no_grad():
-            bad = rms > guard_rms
-            return torch.where(bad.view(-1, 1, 1, 1), fallback, primary)
+            bad = (rms > guard_rms) | (~torch.isfinite(rms))
+            selected = torch.where(bad.view(-1, 1, 1, 1), fallback, primary)
+            if not bool(torch.isfinite(selected).all().item()):
+                raise ValueError(
+                    "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
+                    if not bool(torch.isfinite(primary).all().item())
+                    else "Fallback output contains non-finite (NaN/Inf) values"
+                )
+            return selected
 
     if _is_numpy_array(primary) and _is_numpy_array(fallback):
         np = importlib.import_module("numpy")
-        bad = (rms > guard_rms).reshape(-1, 1, 1, 1)
-        return np.where(bad, fallback, primary)
+        bad = ((rms > guard_rms) | (~np.isfinite(rms))).reshape(-1, 1, 1, 1)
+        selected = np.where(bad, fallback, primary)
+        if not bool(np.all(np.isfinite(selected))):
+            raise ValueError(
+                "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
+                if not bool(np.all(np.isfinite(primary)))
+                else "Fallback output contains non-finite (NaN/Inf) values"
+            )
+        return selected
 
-    return [fallback[i] if float(val) > guard_rms else primary[i] for i, val in enumerate(rms)]
+    selected = [
+        fallback[i] if (not math.isfinite(float(val)) or float(val) > guard_rms) else primary[i]
+        for i, val in enumerate(rms)
+    ]
+    if not _all_finite_py(selected):
+        raise ValueError(
+            "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
+            if not _all_finite_py(primary)
+            else "Fallback output contains non-finite (NaN/Inf) values"
+        )
+    return selected
 
 
 class SingleStreamFallbackRouter:
@@ -217,6 +262,7 @@ class SingleStreamFallbackRouter:
 
         self._fallback_frames = 0
         self._total_frames = 0
+        self._finite_frames = 0
         self._calls = 0
         self._max_rms_seen = 0.0
         self._sum_rms = 0.0
@@ -235,9 +281,10 @@ class SingleStreamFallbackRouter:
             self._fallback_stream.wait_stream(caller_stream)
             _record_stream_if_cuda(frame_a, self._fallback_stream)
             _record_stream_if_cuda(frame_b, self._fallback_stream)
+            _record_stream_if_cuda(t, self._fallback_stream)
             _record_stream_if_cuda(primary_out, self._fallback_stream)
 
-            with self._backend.stream_context(self._fallback_stream):
+            with self._backend.stream_context(self._fallback_stream), _no_grad_context():
                 fallback_out = _invoke_interpolator(self._fallback, frame_a, frame_b, t)
                 rms = block_rms_disagreement(
                     primary_out,
@@ -257,17 +304,19 @@ class SingleStreamFallbackRouter:
 
             # Single host transfer of the 1D (N,) RMS vector per batch.
             rms_values = _extract_rms_values(rms)
-            mask = [val > self.guard_rms for val in rms_values]
+            mask = [(not math.isfinite(val)) or (val > self.guard_rms) for val in rms_values]
             fb_count = sum(1 for flag in mask if flag)
             batch_size = len(mask)
             self._fallback_frames += fb_count
             self._total_frames += batch_size
             self._calls += 1
-            if rms_values:
-                batch_max = max(rms_values)
+            finite_vals = [val for val in rms_values if math.isfinite(val)]
+            if finite_vals:
+                batch_max = max(finite_vals)
                 if batch_max > self._max_rms_seen:
                     self._max_rms_seen = batch_max
-                self._sum_rms += sum(rms_values)
+                self._sum_rms += sum(finite_vals)
+                self._finite_frames += len(finite_vals)
 
         return RoutingResult(
             output=selected,
@@ -284,7 +333,7 @@ class SingleStreamFallbackRouter:
     def stats(self) -> RoutingStats:
         """Return a thread-safe snapshot of cumulative routing telemetry."""
         with self._lock:
-            mean_rms = (self._sum_rms / self._total_frames) if self._total_frames > 0 else 0.0
+            mean_rms = (self._sum_rms / self._finite_frames) if self._finite_frames > 0 else 0.0
             return RoutingStats(
                 fallback_frames=self._fallback_frames,
                 total_frames=self._total_frames,
@@ -298,6 +347,7 @@ class SingleStreamFallbackRouter:
         with self._lock:
             self._fallback_frames = 0
             self._total_frames = 0
+            self._finite_frames = 0
             self._calls = 0
             self._max_rms_seen = 0.0
             self._sum_rms = 0.0

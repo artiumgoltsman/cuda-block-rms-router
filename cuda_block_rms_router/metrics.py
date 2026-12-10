@@ -157,6 +157,7 @@ def _block_rms_python(
         ]
 
         max_tile_mse = 0.0
+        has_nan = False
         for r0 in range(0, h, block_size):
             r1 = min(r0 + block_size, h)
             for c0 in range(0, w, block_size):
@@ -168,8 +169,14 @@ def _block_rms_python(
                         tile_sum += row_vals[col]
                 tile_area = (r1 - r0) * (c1 - c0)
                 tile_mse = tile_sum / tile_area
+                if math.isnan(tile_mse):
+                    max_tile_mse = tile_mse
+                    has_nan = True
+                    break
                 if tile_mse > max_tile_mse:
                     max_tile_mse = tile_mse
+            if has_nan:
+                break
         results.append(math.sqrt(max_tile_mse))
 
     return results
