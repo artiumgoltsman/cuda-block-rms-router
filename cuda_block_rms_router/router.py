@@ -181,49 +181,59 @@ def _all_finite_py(obj: Any) -> bool:
     return math.isfinite(float(obj))
 
 
+def _assert_all_finite(selected: Any, primary: Any) -> None:
+    """Verify selected output contains no NaN/Inf; called ONLY when rms has non-finite entries."""
+    if _is_torch_tensor(selected):
+        torch = importlib.import_module("torch")
+        if not bool(torch.isfinite(selected).all().item()):
+            both_bad = not bool(torch.isfinite(primary).all().item())
+            raise ValueError(
+                "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
+                if both_bad
+                else "Fallback output contains non-finite (NaN/Inf) values"
+            )
+        return
+
+    if _is_numpy_array(selected):
+        np = importlib.import_module("numpy")
+        if not bool(np.all(np.isfinite(selected))):
+            both_bad = not bool(np.all(np.isfinite(primary)))
+            raise ValueError(
+                "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
+                if both_bad
+                else "Fallback output contains non-finite (NaN/Inf) values"
+            )
+        return
+
+    if not _all_finite_py(selected):
+        both_bad = not _all_finite_py(primary)
+        raise ValueError(
+            "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
+            if both_bad
+            else "Fallback output contains non-finite (NaN/Inf) values"
+        )
+
+
 def _select_outputs_on_stream(primary: Any, fallback: Any, rms: Any, guard_rms: float) -> Any:
-    """Select per-frame outputs directly on the active compute stream (fail-closed on NaN/Inf).
+    """Select per-frame outputs directly on the active compute stream without extra host sync.
 
     Non-finite RMS values (NaN/Inf) are treated as disagreement and routed to ``fallback``.
-    If both primary and fallback outputs contain non-finite values (or the selected output
-    remains non-finite), raises ``ValueError`` rather than returning corrupted frames.
     """
     if _is_torch_tensor(primary) and _is_torch_tensor(fallback):
         torch = importlib.import_module("torch")
         with torch.no_grad():
             bad = (rms > guard_rms) | (~torch.isfinite(rms))
-            selected = torch.where(bad.view(-1, 1, 1, 1), fallback, primary)
-            if not bool(torch.isfinite(selected).all().item()):
-                raise ValueError(
-                    "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
-                    if not bool(torch.isfinite(primary).all().item())
-                    else "Fallback output contains non-finite (NaN/Inf) values"
-                )
-            return selected
+            return torch.where(bad.view(-1, 1, 1, 1), fallback, primary)
 
     if _is_numpy_array(primary) and _is_numpy_array(fallback):
         np = importlib.import_module("numpy")
         bad = ((rms > guard_rms) | (~np.isfinite(rms))).reshape(-1, 1, 1, 1)
-        selected = np.where(bad, fallback, primary)
-        if not bool(np.all(np.isfinite(selected))):
-            raise ValueError(
-                "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
-                if not bool(np.all(np.isfinite(primary)))
-                else "Fallback output contains non-finite (NaN/Inf) values"
-            )
-        return selected
+        return np.where(bad, fallback, primary)
 
-    selected = [
+    return [
         fallback[i] if (not math.isfinite(float(val)) or float(val) > guard_rms) else primary[i]
         for i, val in enumerate(rms)
     ]
-    if not _all_finite_py(selected):
-        raise ValueError(
-            "Both primary and fallback outputs contain non-finite (NaN/Inf) values"
-            if not _all_finite_py(primary)
-            else "Fallback output contains non-finite (NaN/Inf) values"
-        )
-    return selected
 
 
 class SingleStreamFallbackRouter:
@@ -303,7 +313,11 @@ class SingleStreamFallbackRouter:
             self._fallback_stream.synchronize()
 
             # Single host transfer of the 1D (N,) RMS vector per batch.
+            # Because any NaN/Inf in primary or fallback makes rms[i] non-finite, the
+            # finite-output assertion runs ONLY on the rare non-finite error path.
             rms_values = _extract_rms_values(rms)
+            if any(not math.isfinite(val) for val in rms_values):
+                _assert_all_finite(selected, primary_out)
             mask = [(not math.isfinite(val)) or (val > self.guard_rms) for val in rms_values]
             fb_count = sum(1 for flag in mask if flag)
             batch_size = len(mask)

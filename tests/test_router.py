@@ -620,11 +620,20 @@ class SingleStreamFallbackRouterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             router_t.route(p_nan, f_inf, 0.5)
 
-        # 3. float16 batch routing preserves fp16 output while scoring accurately in fp32
+        from unittest.mock import patch
+
+        from cuda_block_rms_router import router as router_mod
+
+        # 3. float16 batch routing preserves fp16 output & performs zero extra finite-check syncs
         p_fp16 = torch.full((2, 3, 16, 16), 0.2, dtype=torch.float16)
         f_fp16 = torch.full((2, 3, 16, 16), 0.2, dtype=torch.float16)
         f_fp16[1] = torch.tensor(0.5, dtype=torch.float16)
-        res_fp16 = router_t.route(p_fp16, f_fp16, 0.5)
+        with patch.object(
+            router_mod,
+            "_assert_all_finite",
+            side_effect=AssertionError("finite fast-path must not trigger extra host sync"),
+        ):
+            res_fp16 = router_t.route(p_fp16, f_fp16, 0.5)
         self.assertEqual(res_fp16.output.dtype, torch.float16)
         self.assertEqual(res_fp16.fallback_mask, [False, True])
         self.assertAlmostEqual(float(res_fp16.output[1].mean().item()), 0.5, places=3)
